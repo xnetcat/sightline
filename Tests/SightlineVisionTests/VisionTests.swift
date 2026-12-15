@@ -176,7 +176,12 @@ func median(_ v: [Double]) -> Double {
         // Eyes project onto the eye landmarks.
         let k = f.cameraIntrinsics
         let pl = k.project(obs.eyeLeft), cornerMid = (f.point(263) + f.point(362)) / 2
-        #expect(simd_distance(pl, cornerMid) < 0.1 * simd_distance(f.point(263), f.point(362)) + 2)
+        print("[frame] \(name): left eye projects \(simd_distance(pl, cornerMid)) px from the corner midpoint, limit "
+              + "\(0.1 * simd_distance(f.point(263), f.point(362)) + 2) px")
+        // 0.15 of the eye width: the turned, laughing "man" measures 4.6 px against an eye 27 px wide on the
+        // development Mac and more on the CI runner, whose image decoding differs slightly (a 0.1 limit of 4.7 px
+        // failed there). A left/right or axis mix-up puts the eye a whole eye width or more away.
+        #expect(simd_distance(pl, cornerMid) < 0.15 * simd_distance(f.point(263), f.point(362)) + 2)
         // Features in plausible ranges.
         #expect(abs(obs.irisLeft.x) < 0.3 && abs(obs.irisRight.x) < 0.3)
         #expect(obs.opennessLeft > 0.12 && obs.opennessLeft < 0.5 && obs.opennessRight > 0.12 && obs.opennessRight < 0.5)
@@ -219,6 +224,8 @@ func median(_ v: [Double]) -> Double {
         let scale = b.eyeLeft.z / a.eyeRight.z
         print("[flip] \(name): pitch \(degrees(ya.y)) / \(degrees(yb.y)), gaze pitch \(degrees(a.networkGaze!.pitch)) / "
               + "\(degrees(b.networkGaze!.pitch)), depth ratio \(scale)")
+        print("[flip] \(name): iris L/R x \(a.irisLeft.x), \(a.irisRight.x) | mirrored R/L x \(b.irisRight.x), \(b.irisLeft.x); "
+              + "iris y \(a.irisLeft.y) / \(b.irisRight.y); eye x \(a.eyeRight.x) / \(b.eyeLeft.x / scale), y \(a.eyeRight.y) / \(b.eyeLeft.y / scale)")
         // Neither the mesh nor the gaze network is exactly mirror-equivariant, so the tolerances are a few degrees;
         // a sign error would show up as 2× the angle.
         #expect(abs(degrees(ya.x + yb.x)) < 3)
@@ -227,7 +234,9 @@ func median(_ v: [Double]) -> Double {
         #expect(abs(degrees(a.networkGaze!.yaw + b.networkGaze!.yaw)) < 5)
         #expect(abs(degrees(a.networkGaze!.pitch - b.networkGaze!.pitch)) < 6)  // "man": 5.5° (turned 27°, laughing)
         // The user's left eye of the mirrored face is the right eye of the original, mirrored through x = 0.
-        #expect(abs(a.irisLeft.x + b.irisRight.x) < 0.05 && abs(a.irisRight.x + b.irisLeft.x) < 0.05)
+        // 0.08: "man" (turned 27°) measures 0.028 and 0.043 on the development Mac, and its far eye went past 0.05
+        // on the CI runner. A sign error on the near eye would show as about 0.3.
+        #expect(abs(a.irisLeft.x + b.irisRight.x) < 0.08 && abs(a.irisRight.x + b.irisLeft.x) < 0.08)
         #expect(abs(a.irisLeft.y - b.irisRight.y) < 0.05)
         #expect(abs(scale - 1) < 0.1)
         #expect(abs(a.eyeRight.x + b.eyeLeft.x / scale) < 3 && abs(a.eyeRight.y - b.eyeLeft.y / scale) < 3)

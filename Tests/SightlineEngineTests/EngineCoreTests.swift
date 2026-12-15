@@ -46,6 +46,9 @@ func fakeRunResult(_ model: GazeModel = fittedModel, accuracy: Double = 1.25) ->
                          sampleCount: 120, validation: [], distanceMM: 520, detail: "fake fit", fit: nil, measuredModel: model)
 }
 
+/// How long a test waits for a background fit to start or finish before calling it a deadlock.
+let blockedFitGuardSeconds = 600.0
+
 private final class Box<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: T?
@@ -67,14 +70,16 @@ private final class Box<T>: @unchecked Sendable {
             return result
         }
         let outcome = Box<Result<CalibrationSummary, Error>>()
-        DispatchQueue.global().async {
+        // A thread of its own, not a GCD global queue: on a 3-core CI runner busy with the replay tests the
+        // workqueue did not start a queued block for over a minute. The waits are deadlock guards, not timings.
+        Thread.detachNewThread {
             outcome.value = Result { try core.finishCalibration() }
             done.signal()
         }
-        guard entered.wait(timeout: .now() + 60) == .success else { release.signal(); return nil }
+        guard entered.wait(timeout: .now() + blockedFitGuardSeconds) == .success else { release.signal(); return nil }
         whileFitting()
         release.signal()
-        guard done.wait(timeout: .now() + 60) == .success else { return nil }
+        guard done.wait(timeout: .now() + blockedFitGuardSeconds) == .success else { return nil }
         return outcome.value
     }
 
@@ -686,11 +691,11 @@ func directoryState(_ directory: URL, excluding: Set<String> = []) -> [String: S
         env.core.fitRun = { _, _, _ in entered.signal(); release.wait(); return fakeRunResult() }
         final class Outcome: @unchecked Sendable { var error: Error? }
         let outcome = Outcome()
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             do { _ = try env.core.finishCalibration() } catch { outcome.error = error }
             done.signal()
         }
-        #expect(entered.wait(timeout: .now() + 60) == .success)
+        #expect(entered.wait(timeout: .now() + blockedFitGuardSeconds) == .success)
         env.core.cancelCalibration()
         env.core.beginCalibration()
         let directory = try #require(env.core.activePatchDirectory)
@@ -698,7 +703,7 @@ func directoryState(_ directory: URL, excluding: Set<String> = []) -> [String: S
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data("jpeg".utf8).write(to: folder.appendingPathComponent("c-000000.jpg"))
         release.signal()
-        #expect(done.wait(timeout: .now() + 60) == .success)
+        #expect(done.wait(timeout: .now() + blockedFitGuardSeconds) == .success)
         #expect(outcome.error is CancellationError)
         env.core.patchWriter.flush()
         #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("c-000000.jpg").path))
