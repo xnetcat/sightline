@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sightline gaze demo</title>
+<!--
+  Sightline streams gaze over ws://127.0.0.1:7878 as JSON text messages (see README.md).
+    {"type":"hello","version":1,"screen":{"widthPoints","heightPoints","widthMM","heightMM"}}   once, on connect
+    {"type":"gaze","t","status":"tracking","x","y","xNorm","yNorm","confidence","fixation","onScreen",...}
+  xNorm/yNorm are 0..1 across the Mac's built-in display (origin top-left), so the dot is just
+  xNorm * pageWidth, yNorm * pageHeight. Without gaze the message has only "t" and "status".
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 14px system-ui, sans-serif; overflow: hidden; }
+  #state { position: fixed; top: 12px; left: 12px; padding: 4px 10px; border-radius: 12px; background: #333; }
+  #state.on { background: #1d5c34; } #state.err { background: #7a2b2b; }
+  #help { position: fixed; top: 52px; left: 12px; max-width: 460px; padding: 10px 14px; border-radius: 8px; background: #2a2a2a; line-height: 1.5; }
+  #help[hidden] { display: none; }
+  code { background: #111; padding: 1px 5px; border-radius: 4px; }
+  #dot { position: fixed; width: 28px; height: 28px; margin: -14px 0 0 -14px; border-radius: 50%; pointer-events: none;
+         background: rgba(255,190,60,.85); box-shadow: 0 0 24px rgba(255,190,60,.7); transition: opacity .2s, transform .08s; }
+  #dot.fix { background: rgba(110,220,150,.9); box-shadow: 0 0 24px rgba(110,220,150,.7); transform: scale(1.4); }
+</style>
+<div id="state">connecting...</div>
+<div id="help" hidden>
+  Cannot connect. Check that Sightline is open and "Data stream for other apps" is on, and that the port matches (7878).<br>
+  This page must be served from this Mac, not opened as a file. In a terminal, run
+  <code>python3 -m http.server --bind 127.0.0.1 8000</code> in the examples folder, then open
+  <code>http://localhost:8000/web-demo.html</code>.
+</div>
+<div id="dot" style="opacity:0"></div>
+<script>
+  const help = document.getElementById('help'), state = document.getElementById('state'), dot = document.getElementById('dot');
+  function connect() {
+    const ws = new WebSocket('ws://127.0.0.1:7878');
+    ws.onopen = () => { state.textContent = 'connected'; state.className = 'on'; help.hidden = true; };
+    ws.onmessage = (e) => {
+      const m = JSON.parse(e.data);
+      if (m.type === 'hello') state.textContent = `connected (screen ${m.screen.widthPoints}x${m.screen.heightPoints} pt)`;
+      if (m.type !== 'gaze') return;
+      if (m.status !== 'tracking') { dot.style.opacity = 0; state.textContent = 'connected: ' + m.status; return; }
+      dot.style.opacity = m.onScreen ? Math.max(0.2, m.confidence) : 0;
+      dot.style.left = m.xNorm * innerWidth + 'px';
+      dot.style.top = m.yNorm * innerHeight + 'px';
+      dot.classList.toggle('fix', m.fixation);
+    };
+    ws.onclose = () => { state.textContent = 'disconnected, retrying...'; state.className = 'err'; dot.style.opacity = 0; help.hidden = false; setTimeout(connect, 1000); };
+  }
+  connect();
+</script>

@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  # Runs the test suite with its third-party inputs (Python packages, the benchmark dataset). It has no access to
+  # any secret; signing happens in a separate job on a fresh runner so nothing fetched here can reach the key.
+  test:
+    name: Build and test
+    runs-on: xcode-27
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag matches VERSION
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match VERSION (${version}); expected v${version}"
+            exit 1
+          fi
+
+      - name: Cache ONNX Runtime
+        uses: actions/cache@v6
+        with:
+          path: Vendor/onnxruntime
+          key: onnxruntime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-deps.sh') }}
+
+      - name: Fetch dependencies
+        run: make deps
+
+      - name: Restore benchmark data
+        uses: actions/cache/restore@v6
+        with:
+          path: BenchData/MPIIFaceGaze
+          key: mpiifacegaze-${{ hashFiles('tools/bench/fetch_mpiifacegaze.py') }}
+
+      - name: Set up Python for the dataset fetcher
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Fetch benchmark data (MPIIFaceGaze subset)
+        continue-on-error: true
+        run: ./scripts/ci/fetch-bench-data.sh
+
+      - name: Release build
+        run: make build
+
+      - name: Test
+        run: |
+          set -o pipefail
+          make test 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      - name: Test report
+        if: always()
+        run: ./scripts/ci/report-tests.sh "$RUNNER_TEMP/test.log"
+
+  build:
+    name: Build, sign, notarize
+    needs: test
+    runs-on: xcode-27
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # CFBundleVersion is the commit count
+
+      - name: Check the tag matches VERSION
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match VERSION (${version}); expected v${version}"
+            exit 1
+          fi
+          echo "Releasing ${version}"
+
+      # Decide what this release can be from which secrets exist, without exposing them to later steps.
+      - name: Signing mode
+        id: mode
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          KEY_P8: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          mode=adhoc
+          if [ -n "$P12" ] && [ -n "$P12_PASSWORD" ]; then
+            mode=signed
+            if { [ -n "$KEY_P8" ] && [ -n "$KEY_ID" ]; } || { [ -n "$APPLE_ID" ] && [ -n "$TEAM_ID" ] && [ -n "$PASSWORD" ]; }; then
+              mode=notarized
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Release mode: $mode" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$mode" = adhoc ]; then
+            echo "::warning::DEVELOPER_ID_P12_BASE64 / DEVELOPER_ID_P12_PASSWORD are not set: this release is ad hoc signed and not notarized"
+          elif [ "$mode" = signed ]; then
+            echo "::warning::No notarization secrets: this release is Developer ID signed but not notarized"
+          fi
+
+      # No caches, no pip and no dataset download in this job: it is the only one that sees the signing secrets.
+      # ONNX Runtime is downloaded fresh and checked against the SHA-256 pinned in scripts/fetch-deps.sh.
+      - name: Fetch dependencies
+        run: make deps
+
+      # Temporary keychain holding only the Developer ID certificate; deleted in the last step.
+      - name: Import Developer ID certificate
+        if: steps.mode.outputs.mode != 'adhoc'
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/sightline-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$keychain_password"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          (umask 077; printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/developer-id.p12")
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -f pkcs12 -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          {
+            echo "SIGHTLINE_KEYCHAIN=$keychain"
+            echo "SIGHTLINE_SIGN_IDENTITY=auto"
+          } >> "$GITHUB_ENV"
+
+      - name: Build app
+        run: make app
+
+      - name: Notarize and staple the app
+        if: steps.mode.outputs.mode == 'notarized'
+        env:
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: ./scripts/notarize.sh dist/Sightline.app
+
+      - name: Package DMG
+        run: make dmg
+
+      - name: Notarize and staple the DMG
+        if: steps.mode.outputs.mode == 'notarized'
+        env:
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: make notarize
+
+      - name: Release notes
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          dmg="Sightline-${version}-arm64.dmg"
+          {
+            case "$MODE" in
+              notarized)
+                echo "Developer ID signed and notarized by Apple. Requires macOS 14 or later on Apple silicon." ;;
+              signed)
+                echo "> [!WARNING]"
+                echo "> **Signed but NOT notarized.** macOS will block the first launch. After copying Sightline to"
+                echo "> Applications, open System Settings > Privacy & Security and choose **Open Anyway**." ;;
+              *)
+                echo "> [!CAUTION]"
+                echo "> **UNSIGNED BUILD (ad hoc signature, not notarized).** This release was built without the"
+                echo "> Developer ID signing secrets. macOS will refuse to open it until you remove the quarantine"
+                echo "> flag: \`xattr -dr com.apple.quarantine /Applications/Sightline.app\`. Only do this if you"
+                echo "> trust this build; otherwise build it from source (see README)." ;;
+            esac
+            echo
+            echo "Open \`${dmg}\` and drag Sightline to Applications."
+            echo
+            echo "SHA-256: \`$(cut -d' ' -f1 "dist/${dmg}.sha256")\`"
+          } > dist/release-notes.md
+          cat dist/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+            dist/release-notes.md
+          if-no-files-found: error
+
+      - name: Delete temporary keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/sightline-signing.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain"
+          fi
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ needs.build.outputs.mode }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          title="Sightline ${version}"
+          if [ "$MODE" != notarized ]; then title="${title} (${MODE}, not notarized)"; fi
+          cd release
+          (shasum -a 256 -c ./*.dmg.sha256 2>/dev/null || sha256sum -c ./*.dmg.sha256)
+          # A maintainer may already have published this tag from their own Mac with a locally notarized
+          # image (scripts/publish-release.sh). Never replace those files with a build that is not notarized.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            if [ "$MODE" = notarized ]; then
+              gh release upload "$GITHUB_REF_NAME" ./*.dmg ./*.dmg.sha256 --clobber
+              echo "Replaced the files of the existing release with this notarized build." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::notice::A release for $GITHUB_REF_NAME already exists; this $MODE build was tested but not published."
+              echo "A release for $GITHUB_REF_NAME already exists (published by a maintainer). This run built and tested the tag in mode '$MODE' and left the published files untouched." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" ./*.dmg ./*.dmg.sha256 \
+              --verify-tag --title "$title" --notes-file release-notes.md
+          fi

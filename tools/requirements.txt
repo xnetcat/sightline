@@ -1,0 +1,12 @@
+numpy>=2,<2.3
+mediapipe
+opencv-python-headless
+onnx
+onnxruntime
+onnxscript
+torch
+torchvision
+timm
+tensorflow
+tf2onnx
+scipy

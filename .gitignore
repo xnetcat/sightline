@@ -1,0 +1,36 @@
+# Build output
+.build*/
+dist/
+.swiftpm/
+*.xcodeproj/
+DerivedData/
+
+# Fetched by `make deps`
+Vendor/onnxruntime/
+
+# Benchmark data: a non-redistributable research dataset (MPIIFaceGaze, CC BY-NC-SA) fetched by
+# tools/bench/fetch_mpiifacegaze.py, and BenchData/user-sessions/ with private recordings. Never commit any of it.
+BenchData/
+
+# Python tooling: virtualenvs (tools/.venv, tools/.venv-unigaze, tools/bench/.venv), caches, downloads
+.venv*/
+__pycache__/
+*.pyc
+tools/downloads/
+
+# Large generated models; Models/*.onnx are committed as plain files
+*.mlpackage/
+*.mlpackage
+*.mlmodelc/
+
+# Signing and notarization material must never be committed
+*.p12
+*.p8
+*.cer
+*.provisionprofile
+
+# Editors and macOS
+.DS_Store
+.vscode/
+.idea/
+renders/

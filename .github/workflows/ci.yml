@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Apple Silicon runner with Xcode 27 (macOS 27). Pin the Xcode that matches the local Command Line Tools 27.2
+  # toolchain (Swift 6.4) instead of the image default.
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  build-test:
+    name: Build, test, app smoke test
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcode-select -p
+          swift --version
+          uname -m
+
+      - name: Cache ONNX Runtime
+        uses: actions/cache@v6
+        with:
+          path: Vendor/onnxruntime
+          key: onnxruntime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-deps.sh') }}
+
+      - name: Fetch dependencies
+        run: make deps
+
+      # The engine replay tests need MPIIFaceGaze p01 (research dataset, not in the repo). Fetch it once and keep
+      # it in the Actions cache; if the fetch fails the tests skip and report-tests.sh says so loudly.
+      - name: Restore benchmark data
+        id: bench-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: BenchData/MPIIFaceGaze
+          key: mpiifacegaze-${{ hashFiles('tools/bench/fetch_mpiifacegaze.py') }}
+
+      - name: Set up Python for the dataset fetcher
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Fetch benchmark data (MPIIFaceGaze subset)
+        id: bench
+        continue-on-error: true
+        run: ./scripts/ci/fetch-bench-data.sh
+
+      - name: Save benchmark data
+        if: steps.bench.outcome == 'success' && steps.bench-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: BenchData/MPIIFaceGaze
+          key: mpiifacegaze-${{ hashFiles('tools/bench/fetch_mpiifacegaze.py') }}
+
+      - name: Release build
+        run: make build
+
+      - name: Test
+        run: |
+          set -o pipefail
+          make test 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      - name: Test report
+        if: always()
+        run: ./scripts/ci/report-tests.sh "$RUNNER_TEMP/test.log"
+
+      - name: Build app (ad hoc signed)
+        env:
+          SIGHTLINE_BUILD_NUMBER: ${{ github.run_number }}
+        run: make app
+
+      - name: UI smoke test (render every window state)
+        run: |
+          rm -rf renders
+          dist/Sightline.app/Contents/MacOS/Sightline --render renders
+          count="$(find renders -name '*.png' -size +1k | wc -l | tr -d ' ')"
+          echo "Rendered $count PNGs"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::Sightline --render produced no images"
+            exit 1
+          fi
+          echo "UI smoke test: rendered $count window states" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Zip app
+        run: ditto -c -k --keepParent dist/Sightline.app "$RUNNER_TEMP/Sightline-adhoc.zip"
+
+      - name: Upload renders
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: renders
+          path: renders
+          if-no-files-found: warn
+
+      - name: Upload app
+        uses: actions/upload-artifact@v7
+        with:
+          name: Sightline-adhoc
+          path: ${{ runner.temp }}/Sightline-adhoc.zip
+          if-no-files-found: error
